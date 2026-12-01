@@ -5,6 +5,7 @@ public API contracts are added incrementally by stories.
 */
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 #[cfg(test)]
 mod conformance;
