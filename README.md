@@ -67,20 +67,20 @@ cargo check
 
 # Explicit memory backend (a crypto backend and a block-size tier are required
 # once default features are off)
-cargo check --no-default-features --features backend-memory,schnorr,block-size-2016
+cargo check --no-default-features --features backend-memory,schnorr,block-size-2015
 
-# Explicit RP2040 backend (the 2016 tier: the rp2040 backend fits blocks up to 3949 B)
-cargo check --no-default-features --features backend-rp2040,schnorr,block-size-2016
+# Explicit RP2040 backend (the 2015 tier: the rp2040 backend fits blocks up to 3949 B)
+cargo check --no-default-features --features backend-rp2040,schnorr,block-size-2015
 
 # No backend (the blockchain builds this way and supplies its own)
-cargo check --no-default-features --features schnorr,block-size-2016
+cargo check --no-default-features --features schnorr,block-size-2015
 ```
 
 These combinations must fail:
 
 ```sh
 # Multiple backends selected
-cargo check --no-default-features --features backend-memory,backend-rp2040,schnorr,block-size-2016
+cargo check --no-default-features --features backend-memory,backend-rp2040,schnorr,block-size-2015
 
 # The rp2040 backend with a tier above its page
 cargo check --no-default-features --features backend-rp2040,schnorr,block-size-65536
@@ -109,10 +109,13 @@ cargo check --no-default-features --features backend-rp2040,schnorr,block-size-6
 persistence/retrieval, and control-plane management:
 
 - `init(private_key, own_node_id, init_params)`
-- `save_block(storage_index, block)`
+- `save_block(storage_index, block, flag)` — `flag` is one caller-owned bit
+  stored in the same write as the block (the blockchain's "signatures accepted"
+  verdict, DEC-420 / DEC-426); there is no other way to write it
 - `read_block_into(storage_index, out)` — the read each backend implements; it
-  fills the caller's `MAX_BLOCK_SIZE` buffer (`read_block(storage_index)` is a
-  provided method returning an owned `Block`)
+  fills the caller's `MAX_BLOCK_SIZE` buffer and returns the slot's flag after
+  the integrity check (`read_block(storage_index)` is a provided method
+  returning an owned `Block`)
 - `capacity()`
 - `set_chain_configuration(block)`
 - `load_control_data()`
@@ -179,6 +182,7 @@ cargo build --target thumbv6m-none-eabi
 For `backend-memory`, `STORAGE_SIZE` is interpreted as total storage bytes.
 
 - Control-plane reserves `CONTROL_PLANE_COUNT * CONTROL_PLANE_ENTRY_SIZE` bytes at the start.
-- Effective slot count is `(STORAGE_SIZE - control_plane_reserved_bytes) / MAX_BLOCK_SIZE` (integer division, saturating at zero).
+- A slot is `MAX_BLOCK_SIZE + 1` bytes: the zero-padded block, then its flag byte (as on the RP2040 backend).
+- Effective slot count is `(STORAGE_SIZE - control_plane_reserved_bytes) / (MAX_BLOCK_SIZE + 1)` (integer division, saturating at zero).
 - Any remainder bytes after control-plane reservation and slot packing are intentionally unused.
 - Empty slot is identified by first byte `0` (version byte `0` means empty).

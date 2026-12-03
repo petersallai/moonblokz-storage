@@ -637,7 +637,7 @@ This appendix defines architecture-level data structure contracts and ownership 
   - fixed-size header + variable-size payload
   - little-endian for multi-byte fields
   - payload structure depends on payload type
-- `MAX_BLOCK_SIZE` is the build's block capacity from `moonblokz-chain-types`, selected by a block-size tier feature (`block-size-2016` default, `block-size-65536`; DEC-220). The control plane persists it as a `u32` (DEC-226). The rp2040 backend fits only tiers up to 3949 B (one control-plane replica per 4096 B page); a larger tier fails to compile there.
+- `MAX_BLOCK_SIZE` is the build's block capacity from `moonblokz-chain-types`, selected by a block-size tier feature (`block-size-2015` default, `block-size-65536`; DEC-220). The control plane persists it as a `u32` (DEC-226). The rp2040 backend fits only tiers up to 3949 B (one control-plane replica per 4096 B page); a larger tier fails to compile there.
 
 **Header Fields (Part V):**
 - `version (u8)`
@@ -656,7 +656,9 @@ This appendix defines architecture-level data structure contracts and ownership 
 - Storage index type uses canonical naming: `storage_index`.
 - RP2040 backend uses flash page-based placement with compile-time constants:
   - `FLASH_PAGE_SIZE = 4096`
-  - `BLOCKS_PER_PAGE = FLASH_PAGE_SIZE / SLOT_SIZE_BYTES` (floor), with `SLOT_SIZE_BYTES = MAX_BLOCK_SIZE + HASH_SIZE`
+  - `BLOCKS_PER_PAGE = FLASH_PAGE_SIZE / SLOT_SIZE_BYTES` (floor), with `SLOT_SIZE_BYTES = MAX_BLOCK_SIZE + 1 + HASH_SIZE`
+  - slot layout: the zero-padded block area (`MAX_BLOCK_SIZE` bytes), the caller's flag byte at offset `MAX_BLOCK_SIZE` (`0x00` clear, `0x01` set, any other value malformed), then the SHA-256 over the block area and the flag; on the 2015 B reference tier 2015 + 1 + 32 = 2048 B, two slots per page (DEC-419, DEC-427)
+  - the flag is written in the same page program as its block and read back with it after the hash check; there is no flag-only write (DEC-426)
 - `BLOCKS_PER_PAGE` must be `>= 1`, otherwise build/config is invalid.
 - Mapping rules:
   - `page_index = storage_index / BLOCKS_PER_PAGE`
@@ -668,7 +670,7 @@ This appendix defines architecture-level data structure contracts and ownership 
 
 ### Invariants
 
-- A block returned from storage is valid only if integrity/hash verification succeeds.
+- A block returned from storage is valid only if integrity/hash verification succeeds; its flag is returned only with it.
 - Invalid index and unavailable block are distinct outcomes.
 - Partial/invalid persisted data must produce explicit typed errors.
 - Backend implementations must preserve identical public contract semantics for the same input conditions.
@@ -701,7 +703,7 @@ This appendix defines architecture-level data structure contracts and ownership 
 
 - Additive changes to data structures require backward-compatibility review.
 - Breaking type/binary-layout changes require explicit versioning and migration strategy definition before release-phase publication.
-- Pre-release layout change (Story 6.15, DEC-226): the control-plane `max_block_size` field widened from `u16` to `u32` without a version bump, because no system is deployed. Rollback in both directions: a record in the other layout fails its CRC (the CRC offset moved by 2 bytes), loads as `ControlPlaneCorrupted`, and the node waits for `/I_…` and re-initializes, wiping identity, chain configuration and blocks. The first release fixes this layout at version 1.
+- Pre-release layout change (Story 6.15, DEC-226): the control-plane `max_block_size` field widened from `u16` to `u32` without a version bump, because no system is deployed. Rollback in both directions: a record in the other layout fails its CRC (the CRC offset moved by 2 bytes), loads as `ControlPlaneCorrupted`, and the node waits for `/I_…` and re-initializes, wiping identity, chain configuration and blocks. Story 12.4 (DEC-419, DEC-427, DEC-430) moved the tier to 2015 B and added the slot flag the same way, still version 1: a 2016-tier record fails its CRC (the CRC offset moved by 1 byte) and the node re-initializes. No format version is raised before a live chain exists; the first release fixes this layout at version 1.
 - Architecture and docs must be updated before implementation diverges from this contract.
 
 ### AI Agent Implementation Guidance

@@ -31,7 +31,9 @@ const CONTROL_PLANE_RESERVED_BYTES: usize = CONTROL_PLANE_COUNT * CONTROL_PLANE_
 ///
 /// Capacity rule:
 /// - Control-plane uses the first `CONTROL_PLANE_COUNT * CONTROL_PLANE_ENTRY_SIZE` bytes.
-/// - Effective block slots are `(STORAGE_SIZE - control_plane_reserved_bytes) / MAX_BLOCK_SIZE`.
+/// - A slot is `MAX_BLOCK_SIZE + 1` bytes: the zero-padded block, then its
+///   flag byte (`0x00` clear, `0x01` set; DEC-427), as on the RP2040 backend.
+/// - Effective block slots are `(STORAGE_SIZE - control_plane_reserved_bytes) / (MAX_BLOCK_SIZE + 1)`.
 /// - Remainder bytes are intentionally unused.
 /// - Empty slot marker is `slot[0] == 0` (block version byte is zero).
 ///
@@ -53,7 +55,7 @@ const CONTROL_PLANE_RESERVED_BYTES: usize = CONTROL_PLANE_COUNT * CONTROL_PLANE_
 ///     Ok(b) => b,
 ///     Err(_) => panic!("block parse failed"),
 /// };
-/// assert!(backend.save_block(1, &block).is_ok());
+/// assert!(backend.save_block(1, &block, false).is_ok());
 ///
 /// for storage_index in 0u32..4u32 {
 ///     match backend.read_block(storage_index) {
@@ -80,9 +82,12 @@ impl<const STORAGE_SIZE: usize> Default for MemoryBackend<STORAGE_SIZE> {
     }
 }
 
+/// One slot: the block area, then its flag byte (DEC-427).
+const SLOT_SIZE: usize = MAX_BLOCK_SIZE + 1;
+
 impl<const STORAGE_SIZE: usize> MemoryBackend<STORAGE_SIZE> {
     const MAX_STORAGE_SLOTS: StorageIndex = if STORAGE_SIZE > CONTROL_PLANE_RESERVED_BYTES {
-        ((STORAGE_SIZE - CONTROL_PLANE_RESERVED_BYTES) / MAX_BLOCK_SIZE) as StorageIndex
+        ((STORAGE_SIZE - CONTROL_PLANE_RESERVED_BYTES) / SLOT_SIZE) as StorageIndex
     } else {
         0
     };
@@ -110,8 +115,8 @@ impl<const STORAGE_SIZE: usize> MemoryBackend<STORAGE_SIZE> {
             return Err(StorageError::InvalidIndex);
         }
 
-        let slot_start = CONTROL_PLANE_RESERVED_BYTES + storage_index as usize * MAX_BLOCK_SIZE;
-        let slot_end = slot_start + MAX_BLOCK_SIZE;
+        let slot_start = CONTROL_PLANE_RESERVED_BYTES + storage_index as usize * SLOT_SIZE;
+        let slot_end = slot_start + SLOT_SIZE;
         Ok((slot_start, slot_end))
     }
 
@@ -380,6 +385,7 @@ impl<const STORAGE_SIZE: usize> StorageTrait for MemoryBackend<STORAGE_SIZE> {
         &mut self,
         storage_index: StorageIndex,
         block: &Block,
+        flag: bool,
     ) -> Result<(), StorageError> {
         let (slot_start, slot_end) = Self::slot_range(storage_index)?;
 
@@ -391,6 +397,7 @@ impl<const STORAGE_SIZE: usize> StorageTrait for MemoryBackend<STORAGE_SIZE> {
         self.storage[slot_start..slot_end].fill(0);
         let write_end = slot_start + block_bytes.len();
         self.storage[slot_start..write_end].copy_from_slice(block_bytes);
+        self.storage[slot_start + MAX_BLOCK_SIZE] = u8::from(flag);
         Ok(())
     }
 
@@ -398,15 +405,21 @@ impl<const STORAGE_SIZE: usize> StorageTrait for MemoryBackend<STORAGE_SIZE> {
         &self,
         storage_index: StorageIndex,
         out: &mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let (slot_start, slot_end) = Self::slot_range(storage_index)?;
         let slot = &self.storage[slot_start..slot_end];
         if slot[0] == 0 {
             return Err(StorageError::BlockAbsent);
         }
-        BlockView::from_bytes(slot).map_err(|_| StorageError::BackendIo { code: 2 })?;
-        out.copy_from_slice(slot);
-        Ok(())
+        let flag = match slot[MAX_BLOCK_SIZE] {
+            0 => false,
+            1 => true,
+            _ => return Err(StorageError::BackendIo { code: 2 }),
+        };
+        let block = &slot[..MAX_BLOCK_SIZE];
+        BlockView::from_bytes(block).map_err(|_| StorageError::BackendIo { code: 2 })?;
+        out.copy_from_slice(block);
+        Ok(flag)
     }
 
     fn capacity(&self) -> StorageIndex {
@@ -441,9 +454,9 @@ mod tests {
     const TEST_PRIVATE_KEY: [u8; PRIVATE_KEY_SIZE] = [7u8; PRIVATE_KEY_SIZE];
     const TEST_NODE_ID: u32 = 42;
     const TEST_INIT_PARAMS: [u8; INIT_PARAMS_SIZE] = [9u8; INIT_PARAMS_SIZE];
-    const TEST_STORAGE_SIZE_2_SLOTS: usize = CONTROL_PLANE_RESERVED_BYTES + (2 * MAX_BLOCK_SIZE);
-    const TEST_STORAGE_SIZE_3_SLOTS: usize = CONTROL_PLANE_RESERVED_BYTES + (3 * MAX_BLOCK_SIZE);
-    const TEST_STORAGE_SIZE_4_SLOTS: usize = CONTROL_PLANE_RESERVED_BYTES + (4 * MAX_BLOCK_SIZE);
+    const TEST_STORAGE_SIZE_2_SLOTS: usize = CONTROL_PLANE_RESERVED_BYTES + (2 * SLOT_SIZE);
+    const TEST_STORAGE_SIZE_3_SLOTS: usize = CONTROL_PLANE_RESERVED_BYTES + (3 * SLOT_SIZE);
+    const TEST_STORAGE_SIZE_4_SLOTS: usize = CONTROL_PLANE_RESERVED_BYTES + (4 * SLOT_SIZE);
     const TEST_STORAGE_SIZE_UNDERSIZED: usize = CONTROL_PLANE_RESERVED_BYTES - 1;
 
     fn block_from_len_and_marker(len: usize, marker: u8) -> Block {
@@ -532,6 +545,27 @@ mod tests {
         ));
     }
 
+    /// DEC-427: the memory backend keeps the flag byte after the block, as the
+    /// RP2040 slot does; a byte outside `{0, 1}` is refused like unframed
+    /// bytes, never read as a flag.
+    #[test]
+    fn a_malformed_flag_byte_is_refused() {
+        let mut backend = initialized_backend::<TEST_STORAGE_SIZE_2_SLOTS>();
+        assert!(
+            backend
+                .save_block(1, &block_from_len_and_marker(HEADER_SIZE, 5), true)
+                .is_ok()
+        );
+        let (slot_start, _) = MemoryBackend::<TEST_STORAGE_SIZE_2_SLOTS>::slot_range(1)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(backend.storage[slot_start + MAX_BLOCK_SIZE], 1);
+        backend.storage[slot_start + MAX_BLOCK_SIZE] = 2;
+        assert!(matches!(
+            backend.read_block(1),
+            Err(StorageError::BackendIo { code: 2 })
+        ));
+    }
+
     #[test]
     fn load_control_data_reports_incompatible_when_all_replicas_incompatible() {
         let mut backend = initialized_backend::<TEST_STORAGE_SIZE_2_SLOTS>();
@@ -598,8 +632,10 @@ mod tests {
     /// the CRC32 of every byte before it, so pinning it pins the whole record:
     /// key, node id, init params, capacity and chain-config block. Captured on
     /// `main` before the split; the value is the same under all three schemes
-    /// and holds for the reference block-size tier only.
-    #[cfg(feature = "block-size-2016")]
+    /// and holds for the reference block-size tier only. Re-pinned for the
+    /// 2015 B tier (Story 12.4): computed independently from the layout (the
+    /// same computation reproduces the 2016 B tier's `0x0ac7_ba57`).
+    #[cfg(feature = "block-size-2015")]
     #[test]
     fn control_plane_layout_matches_pre_split_bytes() {
         let mut key = [0u8; PRIVATE_KEY_SIZE];
@@ -618,14 +654,14 @@ mod tests {
         let entry = backend.read_control_plane_entry(0);
         let mut stored_crc = [0u8; 4];
         stored_crc.copy_from_slice(&entry[CONTROL_CRC32_OFFSET..CONTROL_CRC32_OFFSET + 4]);
-        assert_eq!(u32::from_le_bytes(stored_crc), 0x0ac7_ba57);
+        assert_eq!(u32::from_le_bytes(stored_crc), 0x0bc0_636a);
     }
 
     #[test]
     fn init_stores_control_plane_and_clears_block_slots() {
         let mut backend = MemoryBackend::<TEST_STORAGE_SIZE_2_SLOTS>::new();
         let block = block_from_len_and_marker(HEADER_SIZE, 1);
-        assert!(backend.save_block(0, &block).is_ok());
+        assert!(backend.save_block(0, &block, false).is_ok());
 
         assert!(
             backend
@@ -679,10 +715,10 @@ mod tests {
         let mut backend = initialized_backend::<TEST_STORAGE_SIZE_2_SLOTS>();
         let block = block_from_len_and_marker(HEADER_SIZE, 1);
 
-        assert!(backend.save_block(0, &block).is_ok());
-        assert!(backend.save_block(1, &block).is_ok());
+        assert!(backend.save_block(0, &block, false).is_ok());
+        assert!(backend.save_block(1, &block, false).is_ok());
         assert!(matches!(
-            backend.save_block(2, &block),
+            backend.save_block(2, &block, false),
             Err(StorageError::InvalidIndex)
         ));
     }
@@ -716,7 +752,7 @@ mod tests {
         let mut backend = initialized_backend::<TEST_STORAGE_SIZE_2_SLOTS>();
         let block = block_from_len_and_marker(HEADER_SIZE, 1);
 
-        assert!(backend.save_block(0, &block).is_ok());
+        assert!(backend.save_block(0, &block, false).is_ok());
         let read_block = backend.read_block(0).unwrap();
         assert_eq!(read_block.len(), MAX_BLOCK_SIZE);
         assert_eq!(read_block.serialized_bytes(), &expected_slot_bytes(&block));
@@ -743,8 +779,8 @@ mod tests {
         let first = block_from_len_and_marker(HEADER_SIZE, 3);
         let second = block_from_len_and_marker(HEADER_SIZE + 1, 4);
 
-        assert!(backend.save_block(0, &first).is_ok());
-        assert!(backend.save_block(0, &second).is_ok());
+        assert!(backend.save_block(0, &first, false).is_ok());
+        assert!(backend.save_block(0, &second, false).is_ok());
 
         let read_result = backend.read_block(0);
         assert!(read_result.is_ok());
@@ -758,8 +794,8 @@ mod tests {
         let block_a = block_from_len_and_marker(HEADER_SIZE, 5);
         let block_b = block_from_len_and_marker(HEADER_SIZE + 2, 6);
 
-        assert!(backend.save_block(0, &block_a).is_ok());
-        assert!(backend.save_block(1, &block_b).is_ok());
+        assert!(backend.save_block(0, &block_a, false).is_ok());
+        assert!(backend.save_block(1, &block_b, false).is_ok());
 
         let read_a = backend.read_block(0);
         let read_b = backend.read_block(1);
@@ -778,8 +814,8 @@ mod tests {
         let mut backend = initialized_backend::<TEST_STORAGE_SIZE_4_SLOTS>();
         let block = block_from_len_and_marker(HEADER_SIZE + 1, 7);
 
-        assert!(backend.save_block(1, &block).is_ok());
-        assert!(backend.save_block(3, &block).is_ok());
+        assert!(backend.save_block(1, &block, false).is_ok());
+        assert!(backend.save_block(3, &block, false).is_ok());
 
         assert!(matches!(
             backend.read_block(0),
@@ -812,8 +848,8 @@ mod tests {
             Err(StorageError::BlockAbsent)
         ));
 
-        assert!(backend.save_block(0, &block_a).is_ok());
-        assert!(backend.save_block(2, &block_b).is_ok());
+        assert!(backend.save_block(0, &block_a, false).is_ok());
+        assert!(backend.save_block(2, &block_b, false).is_ok());
 
         let read_a = backend.read_block(0);
         let read_b = backend.read_block(2);
@@ -829,7 +865,7 @@ mod tests {
             Err(StorageError::BlockAbsent)
         ));
         assert!(matches!(
-            backend.save_block(4, &block_a),
+            backend.save_block(4, &block_a, false),
             Err(StorageError::InvalidIndex)
         ));
         assert!(matches!(

@@ -69,13 +69,13 @@ Required behavior:
 
 - `save_block`:
   - validate index bounds
-  - persist fixed-size block bytes
-  - persist hash metadata for retrieve-time integrity verification
+  - persist fixed-size block bytes and the caller's flag byte in the same write
+  - persist hash metadata (over the block bytes and the flag) for retrieve-time integrity verification
 - `read_block`:
   - validate index bounds
   - return `BlockAbsent` for empty slot
   - recompute and compare hash; return `IntegrityFailure` on mismatch
-  - return parsed block on success
+  - return parsed block and its flag on success
 - `init`:
   - backend-local initialization only
   - no chain-level reconstruction logic inside backend
