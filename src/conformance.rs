@@ -70,6 +70,7 @@ mod tests {
 
         assert!(storage.save_block(0, &block_from_marker(63), false).is_ok());
         assert!(matches!(storage.read_block_into(0, &mut out), Ok(false)));
+        assert_eq!(out[1], 63);
         assert!(storage.save_block(1, &block_from_marker(64), true).is_ok());
         assert!(matches!(storage.read_block_into(1, &mut out), Ok(true)));
         assert_eq!(out[1], 64);
