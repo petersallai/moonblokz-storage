@@ -21,7 +21,8 @@ mod tests {
         crate::CONTROL_PLANE_COUNT * TEST_CONTROL_PLANE_ENTRY_SIZE;
     #[cfg(feature = "backend-memory")]
     const TEST_INVALID_INDEX: u32 = if TEST_STORAGE_SIZE > TEST_CONTROL_PLANE_RESERVED_BYTES {
-        ((TEST_STORAGE_SIZE - TEST_CONTROL_PLANE_RESERVED_BYTES) / MAX_BLOCK_SIZE) as u32
+        // A memory slot is the block area plus its flag byte (DEC-427).
+        ((TEST_STORAGE_SIZE - TEST_CONTROL_PLANE_RESERVED_BYTES) / (MAX_BLOCK_SIZE + 1)) as u32
     } else {
         0
     };
@@ -48,6 +49,32 @@ mod tests {
         }
     }
 
+    /// DEC-426 / DEC-427: the slot flag is written with its block and read
+    /// back with it, on every backend; a later write of the same slot replaces
+    /// both.
+    #[test]
+    fn conformance_the_slot_flag_round_trips_with_its_block() {
+        let mut storage = new_backend();
+        assert!(
+            storage
+                .init([1u8; PRIVATE_KEY_SIZE], 1, [0u8; crate::INIT_PARAMS_SIZE])
+                .is_ok()
+        );
+        let mut out = [0u8; MAX_BLOCK_SIZE];
+        assert!(storage.save_block(0, &block_from_marker(61), true).is_ok());
+        assert!(storage.save_block(1, &block_from_marker(62), false).is_ok());
+        assert!(matches!(storage.read_block_into(0, &mut out), Ok(true)));
+        assert_eq!(out[1], 61);
+        assert!(matches!(storage.read_block_into(1, &mut out), Ok(false)));
+        assert_eq!(out[1], 62);
+
+        assert!(storage.save_block(0, &block_from_marker(63), false).is_ok());
+        assert!(matches!(storage.read_block_into(0, &mut out), Ok(false)));
+        assert!(storage.save_block(1, &block_from_marker(64), true).is_ok());
+        assert!(matches!(storage.read_block_into(1, &mut out), Ok(true)));
+        assert_eq!(out[1], 64);
+    }
+
     #[test]
     fn conformance_save_read_round_trip_returns_exact_saved_block() {
         let mut storage = new_backend();
@@ -57,7 +84,7 @@ mod tests {
                 .is_ok()
         );
         let block = block_from_marker(41);
-        assert!(storage.save_block(0, &block).is_ok());
+        assert!(storage.save_block(0, &block, false).is_ok());
 
         let read_result = storage.read_block(0);
         assert!(read_result.is_ok());
@@ -76,7 +103,7 @@ mod tests {
                     .init([7u8; PRIVATE_KEY_SIZE], 9, [0u8; crate::INIT_PARAMS_SIZE])
                     .is_ok()
             );
-            assert!(storage.save_block(0, &block_from_marker(43)).is_ok());
+            assert!(storage.save_block(0, &block_from_marker(43), false).is_ok());
             assert!(
                 storage
                     .set_chain_configuration(&block_from_marker(44))
@@ -150,7 +177,7 @@ mod tests {
             Err(StorageError::InvalidIndex)
         ));
         assert!(matches!(
-            storage.save_block(TEST_INVALID_INDEX, &block),
+            storage.save_block(TEST_INVALID_INDEX, &block, false),
             Err(StorageError::InvalidIndex)
         ));
     }
@@ -173,7 +200,7 @@ mod tests {
             Err(StorageError::InvalidIndex)
         ));
         assert!(matches!(
-            storage.save_block(capacity, &block),
+            storage.save_block(capacity, &block, false),
             Err(StorageError::InvalidIndex)
         ));
     }
@@ -188,8 +215,8 @@ mod tests {
         );
         let block_a = block_from_marker(43);
         let block_b = block_from_marker(44);
-        assert!(storage.save_block(1, &block_a).is_ok());
-        assert!(storage.save_block(3, &block_b).is_ok());
+        assert!(storage.save_block(1, &block_a, false).is_ok());
+        assert!(storage.save_block(3, &block_b, false).is_ok());
 
         assert!(matches!(
             storage.read_block(0),

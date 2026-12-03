@@ -134,14 +134,14 @@ pub trait StorageTrait {
     ///         _own_node_id: u32,
     ///         _init_params: [u8; moonblokz_storage::INIT_PARAMS_SIZE],
     ///     ) -> Result<(), StorageError> { Ok(()) }
-    ///     fn save_block(&mut self, _storage_index: u32, _block: &moonblokz_chain_types::Block) -> Result<(), StorageError> {
+    ///     fn save_block(&mut self, _storage_index: u32, _block: &moonblokz_chain_types::Block, _flag: bool) -> Result<(), StorageError> {
     ///         Ok(())
     ///     }
     ///     fn read_block_into(
     ///         &self,
     ///         _storage_index: u32,
     ///         _out: &mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
-    ///     ) -> Result<(), StorageError> {
+    ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
     ///     }
     ///     fn capacity(&self) -> u32 {
@@ -169,11 +169,17 @@ pub trait StorageTrait {
         init_params: [u8; INIT_PARAMS_SIZE],
     ) -> Result<(), StorageError>;
 
-    /// Persists a block at a specific `storage_index`.
+    /// Persists a block at a specific `storage_index`, with its slot flag.
+    ///
+    /// The flag is one caller-owned bit stored in the same write as the block
+    /// and read back with it; storage gives it no meaning (the blockchain
+    /// stores its "signatures accepted" verdict in it, DEC-420). There is no
+    /// other way to write it: a flag exists only with its block (DEC-426).
     ///
     /// Parameters:
     /// - `storage_index`: destination slot index.
     /// - `block`: canonical block reference to persist.
+    /// - `flag`: the slot flag written with the block.
     ///
     /// Example:
     /// ```
@@ -188,7 +194,7 @@ pub trait StorageTrait {
     ///         _own_node_id: u32,
     ///         _init_params: [u8; moonblokz_storage::INIT_PARAMS_SIZE],
     ///     ) -> Result<(), StorageError> { Ok(()) }
-    ///     fn save_block(&mut self, storage_index: u32, _block: &moonblokz_chain_types::Block) -> Result<(), StorageError> {
+    ///     fn save_block(&mut self, storage_index: u32, _block: &moonblokz_chain_types::Block, _flag: bool) -> Result<(), StorageError> {
     ///         if storage_index != 0 {
     ///             return Err(StorageError::InvalidIndex);
     ///         }
@@ -198,7 +204,7 @@ pub trait StorageTrait {
     ///         &self,
     ///         _storage_index: u32,
     ///         _out: &mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
-    ///     ) -> Result<(), StorageError> {
+    ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
     ///     }
     ///     fn capacity(&self) -> u32 {
@@ -219,12 +225,13 @@ pub trait StorageTrait {
     ///     Ok(b) => b,
     ///     Err(_) => panic!("block parse failed"),
     /// };
-    /// assert!(storage.save_block(0, &block).is_ok());
+    /// assert!(storage.save_block(0, &block, false).is_ok());
     /// ```
     fn save_block(
         &mut self,
         storage_index: StorageIndex,
         block: &Block,
+        flag: bool,
     ) -> Result<(), StorageError>;
 
     /// Reads the block at `storage_index` into the caller's buffer.
@@ -236,6 +243,9 @@ pub trait StorageTrait {
     /// unspecified. The bytes are checked to frame a block. This is
     /// the one read a backend implements; it holds no block-sized copy of
     /// its own, so a reader on a small stack pays for exactly one buffer.
+    ///
+    /// Returns the slot flag written with the block ([`Self::save_block`]),
+    /// only after the slot passed its integrity check.
     ///
     /// Parameters:
     /// - `storage_index`: slot index to read.
@@ -254,14 +264,14 @@ pub trait StorageTrait {
     ///         _own_node_id: u32,
     ///         _init_params: [u8; moonblokz_storage::INIT_PARAMS_SIZE],
     ///     ) -> Result<(), StorageError> { Ok(()) }
-    ///     fn save_block(&mut self, _storage_index: u32, _block: &moonblokz_chain_types::Block) -> Result<(), StorageError> {
+    ///     fn save_block(&mut self, _storage_index: u32, _block: &moonblokz_chain_types::Block, _flag: bool) -> Result<(), StorageError> {
     ///         Ok(())
     ///     }
     ///     fn read_block_into(
     ///         &self,
     ///         _storage_index: u32,
     ///         _out: &mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
-    ///     ) -> Result<(), StorageError> {
+    ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
     ///     }
     ///     fn capacity(&self) -> u32 {
@@ -284,7 +294,7 @@ pub trait StorageTrait {
         &self,
         storage_index: StorageIndex,
         out: &mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<(), StorageError>;
+    ) -> Result<bool, StorageError>;
 
     /// Reads the block at `storage_index` as an owned [`Block`] — the
     /// convenience form of [`Self::read_block_into`] for callers that need to
@@ -317,14 +327,14 @@ pub trait StorageTrait {
     ///         _own_node_id: u32,
     ///         _init_params: [u8; moonblokz_storage::INIT_PARAMS_SIZE],
     ///     ) -> Result<(), StorageError> { Ok(()) }
-    ///     fn save_block(&mut self, _storage_index: u32, _block: &moonblokz_chain_types::Block) -> Result<(), StorageError> {
+    ///     fn save_block(&mut self, _storage_index: u32, _block: &moonblokz_chain_types::Block, _flag: bool) -> Result<(), StorageError> {
     ///         Ok(())
     ///     }
     ///     fn read_block_into(
     ///         &self,
     ///         _storage_index: u32,
     ///         _out: &mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
-    ///     ) -> Result<(), StorageError> {
+    ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
     ///     }
     ///     fn capacity(&self) -> u32 {
@@ -375,15 +385,16 @@ impl<T: StorageTrait + ?Sized> StorageTrait for &mut T {
         &mut self,
         storage_index: StorageIndex,
         block: &Block,
+        flag: bool,
     ) -> Result<(), StorageError> {
-        (**self).save_block(storage_index, block)
+        (**self).save_block(storage_index, block, flag)
     }
 
     fn read_block_into(
         &self,
         storage_index: StorageIndex,
         out: &mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         (**self).read_block_into(storage_index, out)
     }
 
