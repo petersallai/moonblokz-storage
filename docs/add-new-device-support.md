@@ -70,12 +70,17 @@ Required behavior:
 - `save_block`:
   - validate index bounds
   - persist fixed-size block bytes and the caller's flag byte in the same write
-  - persist hash metadata (over the block bytes and the flag) for retrieve-time integrity verification
+  - persist hash metadata (over the block bytes and the flag as 0 or 1) for retrieve-time integrity verification
 - `read_block`:
   - validate index bounds
   - return `BlockAbsent` for empty slot
   - recompute and compare hash; return `IntegrityFailure` on mismatch
   - return parsed block and its flag on success
+- `mark_block`:
+  - set the slot's mark without an erase; the block, its flag and the hash stay valid
+  - a save of the same slot clears the mark, a save that rewrites the slot's page for another slot keeps it
+- `is_marked`:
+  - read the mark by majority (`slot_flag::is_marked`), without the hash check; `false` for an empty slot
 - `init`:
   - backend-local initialization only
   - no chain-level reconstruction logic inside backend

@@ -2,7 +2,7 @@
 
 use crate::{
     CONTROL_PLANE_COUNT, CONTROL_PLANE_VERSION, ControlPlaneData, ControlRecord, INIT_PARAMS_SIZE,
-    StorageError, StorageIndex, StorageTrait,
+    StorageError, StorageIndex, StorageTrait, slot_flag,
 };
 use core::cell::RefCell;
 use moonblokz_chain_types::{Block, BlockView, HASH_SIZE, MAX_BLOCK_SIZE, calculate_hash};
@@ -20,10 +20,11 @@ pub const FLASH_PAGE_SIZE: usize = 4096;
 /// Default RP2040 full flash size in bytes.
 pub const RP2040_DEFAULT_FLASH_SIZE: usize = 2 * 1024 * 1024;
 /// Slot flag offset: the caller's flag byte right after the fixed-size block
-/// area (DEC-427). `0x00` clear, `0x01` set, anything else malformed.
+/// area (DEC-427), its bit 0 the flag and the others the mark (DEC-581).
 const SLOT_FLAG_OFFSET: usize = MAX_BLOCK_SIZE;
 /// Slot hash metadata offset, after the block area and the flag. The hash
-/// covers both: `[0, SLOT_HASH_OFFSET)` (DEC-427).
+/// covers both: `[0, SLOT_HASH_OFFSET)` (DEC-427), the flag byte as 0 or 1, so
+/// a mark leaves it valid (DEC-581).
 const SLOT_HASH_OFFSET: usize = SLOT_FLAG_OFFSET + 1;
 /// Total bytes used by one persisted slot (`block bytes + flag + hash`):
 /// 2015 + 1 + 32 = 2048 on the reference tier, two slots per page (DEC-419).
@@ -214,9 +215,17 @@ impl<const RP2040_FLASH_SIZE: usize> Rp2040Backend<RP2040_FLASH_SIZE> {
             + mapping.page_index as usize * FLASH_PAGE_SIZE
     }
 
-    #[cfg(test)]
     fn slot_flash_address(&self, mapping: &Rp2040SlotMapping) -> usize {
         self.page_flash_address(mapping) + mapping.byte_offset_in_page
+    }
+
+    /// The flash address of the slot's flag byte.
+    fn slot_flag_address(&self, storage_index: StorageIndex) -> Result<u32, StorageError> {
+        if storage_index >= self.max_storage_slots {
+            return Err(StorageError::InvalidIndex);
+        }
+        let mapping = map_storage_index(storage_index);
+        Ok((self.slot_flash_address(&mapping) + SLOT_FLAG_OFFSET) as u32)
     }
 
     fn write_slot(
@@ -321,6 +330,7 @@ impl<const RP2040_FLASH_SIZE: usize> Rp2040Backend<RP2040_FLASH_SIZE> {
         let hash_end = hash_start + HASH_SIZE;
         let computed_hash = calculate_hash(&page_buffer[slot_start..hash_start]);
         page_buffer[hash_start..hash_end].copy_from_slice(&computed_hash);
+        page_buffer[slot_start + SLOT_FLAG_OFFSET] = slot_flag::unmarked(flag);
 
         Ok(())
     }
@@ -361,7 +371,7 @@ impl<const RP2040_FLASH_SIZE: usize> Rp2040Backend<RP2040_FLASH_SIZE> {
 
         let slot_start = mapping.byte_offset_in_page;
         let slot_end = slot_start + SLOT_SIZE_BYTES;
-        Self::decode_slot_block(&page_buffer[slot_start..slot_end], out)
+        Self::decode_slot_block(&mut page_buffer[slot_start..slot_end], out)
     }
 
     #[cfg(all(not(test), target_arch = "arm"))]
@@ -379,14 +389,14 @@ impl<const RP2040_FLASH_SIZE: usize> Rp2040Backend<RP2040_FLASH_SIZE> {
 
         let slot_start = mapping.byte_offset_in_page;
         let slot_end = slot_start + SLOT_SIZE_BYTES;
-        Self::decode_slot_block(&page_buffer[slot_start..slot_end], out)
+        Self::decode_slot_block(&mut page_buffer[slot_start..slot_end], out)
     }
 
-    /// Checks the slot's hash (over the block area and the flag), the flag's
-    /// encoding and the framing in place, in the page buffer, and copies the
+    /// Checks the slot's hash (over the block area and the flag's value) and
+    /// the framing in place, in the page buffer, and copies the
     /// block bytes into `out` only once all hold; returns the flag.
     fn decode_slot_block(
-        slot_bytes: &[u8],
+        slot_bytes: &mut [u8],
         out: &mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<bool, StorageError> {
         if slot_bytes.iter().all(|byte| *byte == 0xFF) {
@@ -396,18 +406,15 @@ impl<const RP2040_FLASH_SIZE: usize> Rp2040Backend<RP2040_FLASH_SIZE> {
         let mut stored_hash = [0u8; HASH_SIZE];
         stored_hash.copy_from_slice(&slot_bytes[SLOT_HASH_OFFSET..SLOT_HASH_OFFSET + HASH_SIZE]);
 
+        let flag = slot_flag::flag_value(slot_bytes[SLOT_FLAG_OFFSET]);
+        slot_bytes[SLOT_FLAG_OFFSET] = flag;
         if calculate_hash(&slot_bytes[..SLOT_HASH_OFFSET]) != stored_hash {
             return Err(StorageError::IntegrityFailure);
         }
-        let flag = match slot_bytes[SLOT_FLAG_OFFSET] {
-            0 => false,
-            1 => true,
-            _ => return Err(StorageError::IntegrityFailure),
-        };
         let block_bytes = &slot_bytes[..MAX_BLOCK_SIZE];
         BlockView::from_bytes(block_bytes).map_err(|_| StorageError::IntegrityFailure)?;
         out.copy_from_slice(block_bytes);
-        Ok(flag)
+        Ok(flag != 0)
     }
 
     #[cfg(test)]
@@ -810,6 +817,43 @@ impl<const RP2040_FLASH_SIZE: usize> StorageTrait for Rp2040Backend<RP2040_FLASH
         self.read_slot(&mapping, out)
     }
 
+    fn mark_block(&mut self, storage_index: StorageIndex) -> Result<(), StorageError> {
+        let address = self.slot_flag_address(storage_index)?;
+        // One byte; the flash driver pads the rest of its program with ones,
+        // which leaves it as it is.
+        #[cfg(any(test, not(target_arch = "arm")))]
+        return self
+            .flash_mock
+            .borrow_mut()
+            .write(address, &[slot_flag::MARK])
+            .map_err(|code| StorageError::BackendIo { code });
+
+        #[cfg(all(not(test), target_arch = "arm"))]
+        return self
+            .flash
+            .borrow_mut()
+            .blocking_write(address, &[slot_flag::MARK])
+            .map_err(|_| StorageError::BackendIo { code: 212 });
+    }
+
+    fn is_marked(&self, storage_index: StorageIndex) -> Result<bool, StorageError> {
+        let address = self.slot_flag_address(storage_index)?;
+        let mut raw = [0u8; 1];
+        #[cfg(any(test, not(target_arch = "arm")))]
+        self.flash_mock
+            .borrow()
+            .read(address, &mut raw)
+            .map_err(|code| StorageError::BackendIo { code })?;
+
+        #[cfg(all(not(test), target_arch = "arm"))]
+        self.flash
+            .borrow_mut()
+            .blocking_read(address, &mut raw)
+            .map_err(|_| StorageError::BackendIo { code: 220 })?;
+
+        Ok(slot_flag::is_marked(raw[0]))
+    }
+
     fn capacity(&self) -> StorageIndex {
         self.max_storage_slots
     }
@@ -937,7 +981,10 @@ impl<const SIZE: usize> MockFlash<SIZE> {
         if to_index > SIZE {
             return Err(232);
         }
-        self.data[from_index..to_index].copy_from_slice(bytes);
+        // As NOR flash: a program only clears bits, an erase sets them.
+        for (stored, byte) in self.data[from_index..to_index].iter_mut().zip(bytes) {
+            *stored &= *byte;
+        }
         Ok(())
     }
 }
@@ -1262,7 +1309,7 @@ mod tests {
             let slot = mock_slot_bytes(&backend, 1);
             assert_eq!(slot[0], 11);
             assert!(slot[1..MAX_BLOCK_SIZE].iter().all(|byte| *byte == 0));
-            assert_eq!(slot[MAX_BLOCK_SIZE], u8::from(flag));
+            assert_eq!(slot[MAX_BLOCK_SIZE], if flag { 0xFF } else { 0xFE });
             let mut expected = [0u8; HASH_SIZE];
             for (i, byte) in expected.iter_mut().enumerate() {
                 *byte = u8::from_str_radix(&hash_hex[2 * i..2 * i + 2], 16)
@@ -1275,36 +1322,87 @@ mod tests {
     }
 
     /// DEC-427: the flag is under the slot hash, so corruption cannot turn it
-    /// to set — a clear flag rewritten as `0x01` fails the slot — and a flag
-    /// byte outside `{0, 1}` fails even under a matching hash.
+    /// either way, on an unmarked and on a marked slot.
     #[test]
-    fn a_corrupted_or_malformed_flag_fails_the_slot() {
+    fn a_corrupted_flag_fails_the_slot() {
+        for flag in [false, true] {
+            for marked in [false, true] {
+                let mut backend = Rp2040Backend::<TEST_FLASH_ONE_BLOCK_PAGE>::new_for_tests(0)
+                    .unwrap_or_else(|_| unreachable!());
+                assert!(backend.save_block(0, &block_from_marker(21), flag).is_ok());
+                if marked {
+                    assert!(backend.mark_block(0).is_ok());
+                }
+                let mut slot = mock_slot_bytes(&backend, 0);
+                slot[SLOT_FLAG_OFFSET] ^= 1;
+                backend.write_mock_slot_raw(0, &slot);
+                assert!(matches!(
+                    backend.read_block(0),
+                    Err(StorageError::IntegrityFailure)
+                ));
+            }
+        }
+    }
+
+    /// DEC-581: marking changes the seven mark bits and nothing else, without
+    /// an erase, in either slot of a page; the neighbour's save keeps the raw
+    /// byte, the slot's own save clears it.
+    #[test]
+    fn a_mark_programs_seven_bits_of_the_flag_byte() {
+        for flag in [false, true] {
+            for idx in 0..BLOCKS_PER_PAGE as StorageIndex {
+                let mut backend = Rp2040Backend::<TEST_FLASH_ONE_BLOCK_PAGE>::new_for_tests(0)
+                    .unwrap_or_else(|_| unreachable!());
+                for slot in 0..BLOCKS_PER_PAGE as StorageIndex {
+                    assert!(
+                        backend
+                            .save_block(slot, &block_from_marker(21), flag)
+                            .is_ok()
+                    );
+                }
+                let mut expected = backend.flash_mock.borrow().data;
+                let at = backend
+                    .slot_flag_address(idx)
+                    .unwrap_or_else(|_| unreachable!()) as usize;
+                expected[at] = u8::from(flag);
+                assert!(backend.mark_block(idx).is_ok());
+                assert!(backend.flash_mock.borrow().data == expected);
+
+                let neighbour = (idx + 1) % BLOCKS_PER_PAGE as StorageIndex;
+                assert!(
+                    backend
+                        .save_block(neighbour, &block_from_marker(22), !flag)
+                        .is_ok()
+                );
+                assert_eq!(backend.flash_mock.borrow().data[at], u8::from(flag));
+                assert!(
+                    backend
+                        .save_block(idx, &block_from_marker(23), flag)
+                        .is_ok()
+                );
+                assert_eq!(
+                    backend.flash_mock.borrow().data[at],
+                    slot_flag::unmarked(flag)
+                );
+            }
+        }
+    }
+
+    /// Every value of the byte: marked from four zero mark bits on, whatever
+    /// the flag; the block and its flag read back as long as bit 0 stands.
+    #[test]
+    fn the_mark_is_read_by_majority() {
         let mut backend = Rp2040Backend::<TEST_FLASH_ONE_BLOCK_PAGE>::new_for_tests(0)
             .unwrap_or_else(|_| unreachable!());
-        assert!(backend.save_block(0, &block_from_marker(21), false).is_ok());
-        let mut slot = mock_slot_bytes(&backend, 0);
-        slot[SLOT_FLAG_OFFSET] = 1;
-        backend.write_mock_slot_raw(0, &slot);
-        assert!(matches!(
-            backend.read_block(0),
-            Err(StorageError::IntegrityFailure)
-        ));
-
-        slot[SLOT_FLAG_OFFSET] = 2;
-        let hash = calculate_hash(&slot[..SLOT_HASH_OFFSET]);
-        slot[SLOT_HASH_OFFSET..].copy_from_slice(&hash);
-        backend.write_mock_slot_raw(0, &slot);
-        assert!(matches!(
-            backend.read_block(0),
-            Err(StorageError::IntegrityFailure)
-        ));
-
         assert!(backend.save_block(0, &block_from_marker(21), true).is_ok());
-        backend.with_corrupted_mock_slot_byte(0, SLOT_FLAG_OFFSET);
-        assert!(matches!(
-            backend.read_block(0),
-            Err(StorageError::IntegrityFailure)
-        ));
+        let mut slot = mock_slot_bytes(&backend, 0);
+        for raw in 0..=u8::MAX {
+            slot[SLOT_FLAG_OFFSET] = raw;
+            backend.write_mock_slot_raw(0, &slot);
+            let zeros = (1..8).filter(|bit| raw & (1 << bit) == 0).count();
+            assert!(matches!(backend.is_marked(0), Ok(marked) if marked == (zeros >= 4)));
+            assert_eq!(backend.read_block(0).is_ok(), raw & 1 == 1);
+        }
     }
 
     #[test]

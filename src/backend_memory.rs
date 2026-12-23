@@ -2,7 +2,7 @@
 
 use crate::{
     CONTROL_PLANE_COUNT, CONTROL_PLANE_VERSION, ControlPlaneData, ControlRecord, INIT_PARAMS_SIZE,
-    StorageError, StorageIndex, StorageTrait,
+    StorageError, StorageIndex, StorageTrait, slot_flag,
 };
 use moonblokz_chain_types::{Block, BlockView, MAX_BLOCK_SIZE};
 use moonblokz_crypto::PRIVATE_KEY_SIZE;
@@ -32,7 +32,8 @@ const CONTROL_PLANE_RESERVED_BYTES: usize = CONTROL_PLANE_COUNT * CONTROL_PLANE_
 /// Capacity rule:
 /// - Control-plane uses the first `CONTROL_PLANE_COUNT * CONTROL_PLANE_ENTRY_SIZE` bytes.
 /// - A slot is `MAX_BLOCK_SIZE + 1` bytes: the zero-padded block, then its
-///   flag byte (`0x00` clear, `0x01` set; DEC-427), as on the RP2040 backend.
+///   flag byte (bit 0 the flag, the others the mark; DEC-581), as on the RP2040
+///   backend.
 /// - Effective block slots are `(STORAGE_SIZE - control_plane_reserved_bytes) / (MAX_BLOCK_SIZE + 1)`.
 /// - Remainder bytes are intentionally unused.
 /// - Empty slot marker is `slot[0] == 0` (block version byte is zero).
@@ -397,7 +398,7 @@ impl<const STORAGE_SIZE: usize> StorageTrait for MemoryBackend<STORAGE_SIZE> {
         self.storage[slot_start..slot_end].fill(0);
         let write_end = slot_start + block_bytes.len();
         self.storage[slot_start..write_end].copy_from_slice(block_bytes);
-        self.storage[slot_start + MAX_BLOCK_SIZE] = u8::from(flag);
+        self.storage[slot_start + MAX_BLOCK_SIZE] = slot_flag::unmarked(flag);
         Ok(())
     }
 
@@ -411,15 +412,23 @@ impl<const STORAGE_SIZE: usize> StorageTrait for MemoryBackend<STORAGE_SIZE> {
         if slot[0] == 0 {
             return Err(StorageError::BlockAbsent);
         }
-        let flag = match slot[MAX_BLOCK_SIZE] {
-            0 => false,
-            1 => true,
-            _ => return Err(StorageError::BackendIo { code: 2 }),
-        };
         let block = &slot[..MAX_BLOCK_SIZE];
         BlockView::from_bytes(block).map_err(|_| StorageError::BackendIo { code: 2 })?;
         out.copy_from_slice(block);
-        Ok(flag)
+        Ok(slot_flag::flag_value(slot[MAX_BLOCK_SIZE]) != 0)
+    }
+
+    fn mark_block(&mut self, storage_index: StorageIndex) -> Result<(), StorageError> {
+        let (slot_start, _) = Self::slot_range(storage_index)?;
+        self.storage[slot_start + MAX_BLOCK_SIZE] &= slot_flag::MARK;
+        Ok(())
+    }
+
+    fn is_marked(&self, storage_index: StorageIndex) -> Result<bool, StorageError> {
+        let (slot_start, _) = Self::slot_range(storage_index)?;
+        // An empty slot is all zeros here, not erased flash.
+        Ok(self.storage[slot_start] != 0
+            && slot_flag::is_marked(self.storage[slot_start + MAX_BLOCK_SIZE]))
     }
 
     fn capacity(&self) -> StorageIndex {
@@ -545,25 +554,30 @@ mod tests {
         ));
     }
 
-    /// DEC-427: the memory backend keeps the flag byte after the block, as the
-    /// RP2040 slot does; a byte outside `{0, 1}` is refused like unframed
-    /// bytes, never read as a flag.
+    /// DEC-581: the memory backend keeps the flag byte after the block, coded
+    /// as in the RP2040 slot: the mark and its majority reading leave the flag.
     #[test]
-    fn a_malformed_flag_byte_is_refused() {
-        let mut backend = initialized_backend::<TEST_STORAGE_SIZE_2_SLOTS>();
-        assert!(
-            backend
-                .save_block(1, &block_from_len_and_marker(HEADER_SIZE, 5), true)
-                .is_ok()
-        );
-        let (slot_start, _) = MemoryBackend::<TEST_STORAGE_SIZE_2_SLOTS>::slot_range(1)
-            .unwrap_or_else(|_| unreachable!());
-        assert_eq!(backend.storage[slot_start + MAX_BLOCK_SIZE], 1);
-        backend.storage[slot_start + MAX_BLOCK_SIZE] = 2;
-        assert!(matches!(
-            backend.read_block(1),
-            Err(StorageError::BackendIo { code: 2 })
-        ));
+    fn the_flag_byte_is_coded_as_on_flash() {
+        for flag in [false, true] {
+            let mut backend = initialized_backend::<TEST_STORAGE_SIZE_2_SLOTS>();
+            assert!(
+                backend
+                    .save_block(1, &block_from_len_and_marker(HEADER_SIZE, 5), flag)
+                    .is_ok()
+            );
+            let (slot_start, _) = MemoryBackend::<TEST_STORAGE_SIZE_2_SLOTS>::slot_range(1)
+                .unwrap_or_else(|_| unreachable!());
+            let at = slot_start + MAX_BLOCK_SIZE;
+            assert_eq!(backend.storage[at], slot_flag::unmarked(flag));
+            assert!(backend.mark_block(1).is_ok());
+            assert_eq!(backend.storage[at], u8::from(flag));
+            for (raw, marked) in [(0b0001_1110, false), (0b0000_1110, true)] {
+                backend.storage[at] = raw | u8::from(flag);
+                assert!(matches!(backend.is_marked(1), Ok(m) if m == marked));
+                let mut out = [0u8; MAX_BLOCK_SIZE];
+                assert!(matches!(backend.read_block_into(1, &mut out), Ok(f) if f == flag));
+            }
+        }
     }
 
     #[test]

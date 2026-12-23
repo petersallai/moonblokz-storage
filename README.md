@@ -116,6 +116,11 @@ persistence/retrieval, and control-plane management:
   fills the caller's `MAX_BLOCK_SIZE` buffer and returns the slot's flag after
   the integrity check (`read_block(storage_index)` is a provided method
   returning an owned `Block`)
+- `mark_block(storage_index)` — marks a stored block in place, without an erase
+  (the blockchain marks the blocks that were its active head, DEC-467 /
+  DEC-581); the slot's next save clears it
+- `is_marked(storage_index)` — a one-byte read, by majority, outside the
+  integrity check
 - `capacity()`
 - `set_chain_configuration(block)`
 - `load_control_data()`
@@ -182,7 +187,7 @@ cargo build --target thumbv6m-none-eabi
 For `backend-memory`, `STORAGE_SIZE` is interpreted as total storage bytes.
 
 - Control-plane reserves `CONTROL_PLANE_COUNT * CONTROL_PLANE_ENTRY_SIZE` bytes at the start.
-- A slot is `MAX_BLOCK_SIZE + 1` bytes: the zero-padded block, then its flag byte (as on the RP2040 backend).
+- A slot is `MAX_BLOCK_SIZE + 1` bytes: the zero-padded block, then its flag byte: bit 0 the flag, the other seven the mark (as on the RP2040 backend).
 - Effective slot count is `(STORAGE_SIZE - control_plane_reserved_bytes) / (MAX_BLOCK_SIZE + 1)` (integer division, saturating at zero).
 - Any remainder bytes after control-plane reservation and slot packing are intentionally unused.
 - Empty slot is identified by first byte `0` (version byte `0` means empty).

@@ -657,8 +657,9 @@ This appendix defines architecture-level data structure contracts and ownership 
 - RP2040 backend uses flash page-based placement with compile-time constants:
   - `FLASH_PAGE_SIZE = 4096`
   - `BLOCKS_PER_PAGE = FLASH_PAGE_SIZE / SLOT_SIZE_BYTES` (floor), with `SLOT_SIZE_BYTES = MAX_BLOCK_SIZE + 1 + HASH_SIZE`
-  - slot layout: the zero-padded block area (`MAX_BLOCK_SIZE` bytes), the caller's flag byte at offset `MAX_BLOCK_SIZE` (`0x00` clear, `0x01` set, any other value malformed), then the SHA-256 over the block area and the flag; on the 2015 B reference tier 2015 + 1 + 32 = 2048 B, two slots per page (DEC-419, DEC-427)
+  - slot layout: the zero-padded block area (`MAX_BLOCK_SIZE` bytes), the flag byte at offset `MAX_BLOCK_SIZE` (bit 0 the caller's flag, bits 7..1 the mark, all ones when written; DEC-581), then the SHA-256 over the block area and the flag as 0 or 1; on the 2015 B reference tier 2015 + 1 + 32 = 2048 B, two slots per page (DEC-419, DEC-427)
   - the flag is written in the same page program as its block and read back with it after the hash check; there is no flag-only write (DEC-426)
+  - `mark_block` programs the seven mark bits to zero in place, a one-byte program without an erase; the slot reads as marked when at least four of them are zero, so losing or gaining a mark takes four flipped bits (DEC-486, DEC-581)
 - `BLOCKS_PER_PAGE` must be `>= 1`, otherwise build/config is invalid.
 - Mapping rules:
   - `page_index = storage_index / BLOCKS_PER_PAGE`
@@ -704,6 +705,7 @@ This appendix defines architecture-level data structure contracts and ownership 
 - Additive changes to data structures require backward-compatibility review.
 - Breaking type/binary-layout changes require explicit versioning and migration strategy definition before release-phase publication.
 - Pre-release layout change (Story 6.15, DEC-226): the control-plane `max_block_size` field widened from `u16` to `u32` without a version bump, because no system is deployed. Rollback in both directions: a record in the other layout fails its CRC (the CRC offset moved by 2 bytes), loads as `ControlPlaneCorrupted`, and the node waits for `/I_…` and re-initializes, wiping identity, chain configuration and blocks. Story 12.4 (DEC-419, DEC-427, DEC-430) moved the tier to 2015 B and added the slot flag the same way, still version 1: a 2016-tier record fails its CRC (the CRC offset moved by 1 byte) and the node re-initializes. No format version is raised before a live chain exists; the first release fixes this layout at version 1.
+- Pre-release layout change (Story 9.9, DEC-581): the flag byte is written as `0xFE` or `0xFF` instead of `0x00` or `0x01`, without a version bump (DEC-430). A store of an earlier build must be erased: its slots would all read as marked.
 - Architecture and docs must be updated before implementation diverges from this contract.
 
 ### AI Agent Implementation Guidance

@@ -76,6 +76,57 @@ mod tests {
         assert_eq!(out[1], 64);
     }
 
+    /// DEC-581: a mark leaves the block and its flag, in both neighbouring
+    /// slots; the neighbour's save keeps it, the slot's own save clears it. An
+    /// empty slot is unmarked, an index beyond the capacity an error.
+    #[test]
+    fn conformance_a_mark_survives_all_but_its_own_slots_save() {
+        for idx in 0..2u32 {
+            for flag in [false, true] {
+                let mut storage = new_backend();
+                assert!(
+                    storage
+                        .init([1u8; PRIVATE_KEY_SIZE], 1, [0u8; crate::INIT_PARAMS_SIZE])
+                        .is_ok()
+                );
+                assert!(matches!(storage.is_marked(idx), Ok(false)));
+                assert!(storage.save_block(0, &block_from_marker(61), flag).is_ok());
+                assert!(storage.save_block(1, &block_from_marker(61), flag).is_ok());
+                assert!(matches!(storage.is_marked(idx), Ok(false)));
+                assert!(storage.mark_block(idx).is_ok());
+                assert!(storage.mark_block(idx).is_ok());
+                assert!(matches!(storage.is_marked(idx), Ok(true)));
+                assert!(matches!(storage.is_marked(1 - idx), Ok(false)));
+
+                assert!(
+                    storage
+                        .save_block(1 - idx, &block_from_marker(62), !flag)
+                        .is_ok()
+                );
+                assert!(matches!(storage.is_marked(idx), Ok(true)));
+                let mut out = [0u8; MAX_BLOCK_SIZE];
+                assert!(matches!(storage.read_block_into(idx, &mut out), Ok(f) if f == flag));
+                assert_eq!(out[1], 61);
+
+                assert!(
+                    storage
+                        .save_block(idx, &block_from_marker(63), flag)
+                        .is_ok()
+                );
+                assert!(matches!(storage.is_marked(idx), Ok(false)));
+            }
+        }
+        let mut storage = new_backend();
+        assert!(matches!(
+            storage.mark_block(TEST_INVALID_INDEX),
+            Err(StorageError::InvalidIndex)
+        ));
+        assert!(matches!(
+            storage.is_marked(TEST_INVALID_INDEX),
+            Err(StorageError::InvalidIndex)
+        ));
+    }
+
     #[test]
     fn conformance_save_read_round_trip_returns_exact_saved_block() {
         let mut storage = new_backend();
