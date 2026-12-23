@@ -934,6 +934,8 @@ struct MockFlash<const SIZE: usize> {
     /// that many flips that byte of what it returns, once (a disturbed read).
     #[cfg(test)]
     flip_read: core::cell::Cell<Option<(usize, usize)>>,
+    #[cfg(test)]
+    erases: usize,
 }
 
 #[cfg(any(test, not(target_arch = "arm")))]
@@ -943,6 +945,8 @@ impl<const SIZE: usize> MockFlash<SIZE> {
             data: [0xFF; SIZE],
             #[cfg(test)]
             flip_read: core::cell::Cell::new(None),
+            #[cfg(test)]
+            erases: 0,
         }
     }
 
@@ -972,6 +976,10 @@ impl<const SIZE: usize> MockFlash<SIZE> {
             return Err(231);
         }
         self.data[from_index..to_index].fill(0xFF);
+        #[cfg(test)]
+        {
+            self.erases += 1;
+        }
         Ok(())
     }
 
@@ -1365,7 +1373,9 @@ mod tests {
                     .slot_flag_address(idx)
                     .unwrap_or_else(|_| unreachable!()) as usize;
                 expected[at] = u8::from(flag);
+                let erases = backend.flash_mock.borrow().erases;
                 assert!(backend.mark_block(idx).is_ok());
+                assert_eq!(backend.flash_mock.borrow().erases, erases);
                 assert!(backend.flash_mock.borrow().data == expected);
 
                 let neighbour = (idx + 1) % BLOCKS_PER_PAGE as StorageIndex;
