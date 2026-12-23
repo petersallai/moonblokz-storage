@@ -109,6 +109,32 @@ pub(crate) struct ControlRecord {
     pub(crate) data: ControlPlaneData,
 }
 
+/// A slot's flag byte as stored (DEC-581): bit 0 is the caller's flag, bits
+/// 7..1 are the mark, all ones when the block is written. Marking programs them
+/// to zero, which flash does without an erase.
+#[cfg(any(feature = "backend-memory", feature = "backend-rp2040"))]
+pub(crate) mod slot_flag {
+    /// What marking programs over the byte. Its bit 0 is one, so the flag bit
+    /// is never programmed again.
+    pub(crate) const MARK: u8 = 0x01;
+
+    /// The byte of a freshly written, unmarked slot.
+    pub(crate) const fn unmarked(flag: bool) -> u8 {
+        !MARK | flag as u8
+    }
+
+    /// The flag's own value, the one the slot hash covers.
+    pub(crate) const fn flag_value(raw: u8) -> u8 {
+        raw & MARK
+    }
+
+    /// At least four of the seven mark bits are zero: four flipped bits are
+    /// needed to lose a mark, and four to gain one.
+    pub(crate) const fn is_marked(raw: u8) -> bool {
+        (raw | MARK).count_zeros() >= 4
+    }
+}
+
 /// Synchronous, `no_std` storage API contract for MoonBlokz chain logic.
 pub trait StorageTrait {
     /// Initializes backend storage state.
@@ -143,6 +169,12 @@ pub trait StorageTrait {
     ///         _out: &mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
     ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
+    ///     }
+    ///     fn mark_block(&mut self, _storage_index: u32) -> Result<(), StorageError> {
+    ///         Ok(())
+    ///     }
+    ///     fn is_marked(&self, _storage_index: u32) -> Result<bool, StorageError> {
+    ///         Ok(false)
     ///     }
     ///     fn capacity(&self) -> u32 {
     ///         1
@@ -206,6 +238,12 @@ pub trait StorageTrait {
     ///         _out: &mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
     ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
+    ///     }
+    ///     fn mark_block(&mut self, _storage_index: u32) -> Result<(), StorageError> {
+    ///         Ok(())
+    ///     }
+    ///     fn is_marked(&self, _storage_index: u32) -> Result<bool, StorageError> {
+    ///         Ok(false)
     ///     }
     ///     fn capacity(&self) -> u32 {
     ///         1
@@ -274,6 +312,12 @@ pub trait StorageTrait {
     ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
     ///     }
+    ///     fn mark_block(&mut self, _storage_index: u32) -> Result<(), StorageError> {
+    ///         Ok(())
+    ///     }
+    ///     fn is_marked(&self, _storage_index: u32) -> Result<bool, StorageError> {
+    ///         Ok(false)
+    ///     }
     ///     fn capacity(&self) -> u32 {
     ///         1
     ///     }
@@ -309,6 +353,45 @@ pub trait StorageTrait {
         Block::from_bytes(&out).map_err(|_| StorageError::IntegrityFailure)
     }
 
+    /// Marks the block at `storage_index`, in place: no erase, and the block,
+    /// its flag and its integrity check stay as they are (DEC-581). Storage
+    /// gives the mark no meaning; the blockchain marks the blocks that were its
+    /// active head (DEC-467). A save of the slot clears it, a save of another
+    /// slot does not. The slot must hold a block. Marking twice is harmless.
+    ///
+    /// Parameters:
+    /// - `storage_index`: slot index to mark.
+    ///
+    /// Example:
+    /// ```
+    /// use moonblokz_chain_types::{Block, HEADER_SIZE, MAX_BLOCK_SIZE};
+    /// use moonblokz_storage::StorageTrait;
+    ///
+    /// fn mark<S: StorageTrait>(storage: &mut S) {
+    ///     let mut bytes = [0u8; HEADER_SIZE];
+    ///     bytes[0] = 1;
+    ///     let Ok(block) = Block::from_bytes(&bytes) else {
+    ///         return;
+    ///     };
+    ///     assert!(storage.save_block(0, &block, true).is_ok());
+    ///     assert!(matches!(storage.is_marked(0), Ok(false)));
+    ///     assert!(storage.mark_block(0).is_ok());
+    ///     assert!(matches!(storage.is_marked(0), Ok(true)));
+    /// }
+    /// ```
+    fn mark_block(&mut self, storage_index: StorageIndex) -> Result<(), StorageError>;
+
+    /// Whether the slot at `storage_index` is marked ([`Self::mark_block`]);
+    /// `false` for a slot that never held a block. It reads one byte and checks
+    /// no hash: the mark is outside the integrity check, and is read by
+    /// majority instead (DEC-486, DEC-581).
+    ///
+    /// Parameters:
+    /// - `storage_index`: slot index to read.
+    ///
+    /// The example of [`Self::mark_block`] reads a mark back.
+    fn is_marked(&self, storage_index: StorageIndex) -> Result<bool, StorageError>;
+
     /// Returns deterministic storage slot capacity (`storage_index` upper bound).
     ///
     /// Parameters:
@@ -336,6 +419,12 @@ pub trait StorageTrait {
     ///         _out: &mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
     ///     ) -> Result<bool, StorageError> {
     ///         Err(StorageError::BlockAbsent)
+    ///     }
+    ///     fn mark_block(&mut self, _storage_index: u32) -> Result<(), StorageError> {
+    ///         Ok(())
+    ///     }
+    ///     fn is_marked(&self, _storage_index: u32) -> Result<bool, StorageError> {
+    ///         Ok(false)
     ///     }
     ///     fn capacity(&self) -> u32 {
     ///         4
@@ -400,6 +489,14 @@ impl<T: StorageTrait + ?Sized> StorageTrait for &mut T {
 
     fn read_block(&self, storage_index: StorageIndex) -> Result<Block, StorageError> {
         (**self).read_block(storage_index)
+    }
+
+    fn mark_block(&mut self, storage_index: StorageIndex) -> Result<(), StorageError> {
+        (**self).mark_block(storage_index)
+    }
+
+    fn is_marked(&self, storage_index: StorageIndex) -> Result<bool, StorageError> {
+        (**self).is_marked(storage_index)
     }
 
     fn capacity(&self) -> StorageIndex {
