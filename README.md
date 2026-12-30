@@ -1,3 +1,5 @@
+> **This repository has moved.** MoonBlokz is developed in one repository now: [moonblokz/moonblokz](https://github.com/moonblokz/moonblokz). The content of this one is in [`crates/moonblokz-storage`](https://github.com/moonblokz/moonblokz/tree/main/crates/moonblokz-storage), with its history. This copy is archived and no longer changes.
+
 # moonblokz-storage
 
 MoonBlokz storage contract crate for embedded `no_std` environments.
